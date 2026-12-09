@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from random import randint
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -51,6 +52,8 @@ class StudyTask:
         self.uid = ""
         self.classid = ""
         self.units: List[Any] = []
+        self._compare_cache: Optional[dict] = None   # 班级对比文案缓存(整页解析,较慢)
+        self._compare_at: float = 0.0
 
     def _stopped(self) -> bool:
         return self.stop_event.is_set()
@@ -166,6 +169,34 @@ class StudyTask:
         return welearn_common.fetch_sections(
             self.session, self.cid, self.uid, unit_index - 1, self.classid
         )
+
+    def fetch_stats(self) -> dict:
+        """课程学习概况:练习总数/已完成/平均正确率/累计时长。"""
+        return welearn_common.fetch_course_stats(self.session, self.cid, self.uid)
+
+    def fetch_rank(self) -> dict:
+        """本周努力榜 + 班级对比文案 + 努力值汇总。"""
+        rows = welearn_common.fetch_rank_list(
+            self.session, self.cid, self.uid, self.classid)
+        compare = {}
+        # 班级对比要下载整张课程页(~1MB)只为抠三行文案,变化又很慢,
+        # 所以缓存 5 分钟:首屏仍会取一次,之后切换面板不再卡。
+        now = time.time()
+        if self._compare_cache is None or now - self._compare_at > 300:
+            try:
+                self._compare_cache = welearn_common.fetch_class_compare(
+                    self.session, self.cid)
+                self._compare_at = now
+            except Exception:
+                self._compare_cache = self._compare_cache or {}
+        compare = self._compare_cache or {}
+        effort = {}
+        try:
+            effort = welearn_common.fetch_effort(
+                self.session, self.cid, self.uid, self.classid)
+        except Exception:
+            pass          # 努力值拿不到时界面回退成排名显示
+        return {'rows': rows, 'compare': compare, 'effort': effort}
 
     def _read_study_session(self, common_data: dict, headers: dict) -> Dict[str, str]:
         response = self._post(
@@ -454,13 +485,161 @@ class StudyTask:
                     if not all_units:
                         self.on_log(f"[!] 单元 {unit_idx + 1} 不可用,已跳过")
 
-        if workers == 1:
+        if not pending:
+            # 没有可刷条目时要说清楚,否则结果行是"错误 0 个",看着像跑成功了
+            if self._stopped():
+                self.on_log("[!] 已停止,未提交任何条目")
+            else:
+                self.on_log("[!] 没有可刷的条目(单元不存在 / 已全部完成 / 未开放)")
+        elif workers == 1:
             for item in pending:
                 submit_item(item)
-        elif pending:
+        else:
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 list(executor.map(submit_item, pending))
 
         if section_map and sections_found == 0:
             self.on_log("[!] 未找到任何指定小节(编号超出所选单元的小节范围)")
         return stats
+
+    # ------------------------------------------------------------ 任务页
+    # 「任务」页签里的练习是 ITEM-GUID 的 SCORM 条目,与目录小节同一套接口,
+    # 所以直接复用 _submit_section,只是条目不从 scoLeaves 来,而是从任务页来。
+
+    def fetch_tasks(self) -> List[dict]:
+        return welearn_common.fetch_tasks(self.session, self.cid, self.uid, self.classid)
+
+    def fetch_task_items(self, taskid: str) -> List[dict]:
+        return welearn_common.fetch_task_items(self.session, self.cid, str(taskid))
+
+    def run_task(self, taskid: str, duration: NumericSpan,
+                 accuracy: Optional[NumericSpan] = None,
+                 items=None,
+                 section_gap: NumericSpan = (0, 0),
+                 parallel_workers: int = 1) -> Dict[str, Any]:
+        """刷某条任务内的练习。
+
+        taskid:  任务编号(来自任务列表)
+        items:   要刷的条目 id 列表;None/空 = 该任务内全部未完成条目
+        """
+        try:
+            workers = int(parallel_workers)
+        except (TypeError, ValueError):
+            raise ValueError("并发小节数必须是整数")
+        if not 1 <= workers <= MAX_PARALLEL_WORKERS:
+            raise ValueError(f"并发小节数必须在 1~{MAX_PARALLEL_WORKERS} 之间")
+
+        taskid = str(taskid)
+        all_items = self.fetch_task_items(taskid)
+        wanted = set(items or [])
+        if wanted:
+            picked = [x for x in all_items if x["id"] in wanted]
+            missing = wanted - {x["id"] for x in picked}
+            if missing:
+                self.on_log(f"[!] 有 {len(missing)} 个条目在任务里找不到,已忽略")
+        else:
+            picked = list(all_items)
+
+        stats: Dict[str, Any] = {
+            "total": 0, "succeed": 0, "failed": 0, "errors": [],
+            "skipped": 0,
+            "accuracy_submitted": accuracy is not None,
+            "way1_succeed": 0, "way1_failed": 0,
+            "way2_succeed": 0, "way2_failed": 0,
+        }
+        stats_lock = threading.Lock()
+        pending: List[Tuple[dict, dict]] = []
+
+        for course in picked:
+            if self._stopped():
+                break
+            if course.get("complete"):
+                stats["skipped"] += 1
+                score = course.get("score")
+                tag = f"{score:g}%" if isinstance(score, (int, float)) else "已完成"
+                self.on_log(f'[ 已完成 {tag} ]    {course["location"]}')
+                continue
+            headers = {
+                "Referer": (
+                    "https://welearn.sflep.com/student/StudyCourse.aspx"
+                    f"?tid={taskid}&cid={self.cid}&classid={self.classid}"
+                    f"&sco={course['id']}"
+                )
+            }
+            pending.append((course, headers))
+
+        self.on_log(f"任务 {taskid}:共 {len(all_items)} 条,待刷 {len(pending)} 条")
+
+        def submit_item(item: Tuple[dict, dict]) -> None:
+            course, headers = item
+            if self._stopped():
+                return
+            sampled_duration = self._sample_span(duration)
+            sampled_accuracy = (
+                self._sample_span(accuracy) if accuracy is not None else None
+            )
+            if accuracy is not None:
+                self.on_log(
+                    f'[即将完成]    {course["location"]}  '
+                    f'学习 {sampled_duration} 秒后提交正确率 {sampled_accuracy}%'
+                )
+            else:
+                self.on_log(f'[学习中]    {course["location"]}  {sampled_duration} 秒')
+            try:
+                result = self._submit_section(
+                    course, sampled_duration, sampled_accuracy, headers
+                )
+            except WelearnError as error:
+                if str(error) == "已停止":
+                    return
+                with stats_lock:
+                    stats["total"] += 1
+                    stats["failed"] += 1
+                    stats["errors"].append(course["location"])
+                    stats["way1_failed"] += 1
+                    stats["way2_failed"] += 1
+                self.on_log(f'[!] {course["location"]}: {error}')
+                return
+            if result is None:
+                return
+
+            with stats_lock:
+                stats["total"] += 1
+                if result["setsco_ok"] is True:
+                    stats["way1_succeed"] += 1
+                elif result["setsco_ok"] is False:
+                    stats["way1_failed"] += 1
+                if result["savesco_ok"]:
+                    stats["succeed"] += 1
+                    stats["way2_succeed"] += 1
+                else:
+                    stats["failed"] += 1
+                    stats["errors"].append(course["location"])
+                    stats["way2_failed"] += 1
+
+            if accuracy is not None:
+                self.on_log(
+                    f'>>>>>>>>>>>>>>正确率:{str(sampled_accuracy):>3}%  '
+                    f'方式1:{"成功!!!" if result["setsco_ok"] else "失败!!!"}  '
+                    f'方式2:{"成功!!!" if result["savesco_ok"] else "失败!!!"}'
+                )
+            else:
+                self.on_log(f'[ 完成 ]    {course["location"]}')
+
+            gap = self._sample_span(section_gap)
+            if gap:
+                self._wait(gap)
+
+        if not pending:
+            if self._stopped():
+                self.on_log("[!] 已停止,未提交任何条目")
+            else:
+                self.on_log("[!] 没有可刷的条目(任务可能已全部完成)")
+        elif workers == 1:
+            for item in pending:
+                submit_item(item)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                list(executor.map(submit_item, pending))
+        return stats
+
