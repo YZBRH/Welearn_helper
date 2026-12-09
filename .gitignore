@@ -4,3 +4,18 @@ build/
 __pycache__/
 dist/
 .vscode/
+
+# 本机运行时数据(账号/Cookie 的加密档案实际存在 %LOCALAPPDATA%,这里再兜一层)
+profile.bin
+*.tmp
+desktop.log
+
+# Python
+*.pyc
+.pytest_cache/
+
+# 截图与信息图(仅本地留存,不随项目分发)
+screenshots/
+
+# 程序图标(可选资源,缺失时用系统默认图标)
+assets/
